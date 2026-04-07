@@ -1,5 +1,8 @@
 import 'package:flutter/material.dart';
-import 'package:flutter_blue_plus/flutter_blue_plus.dart';
+import 'package:flutter_bluetooth_serial/flutter_bluetooth_serial.dart';
+import 'package:permission_handler/permission_handler.dart';
+import 'dart:convert';
+import 'dart:typed_data';
 
 void main() {
   runApp(const MyApp());
@@ -40,7 +43,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
 
   // Bluetooth State
   BluetoothDevice? _connectedDevice;
-  BluetoothCharacteristic? _writeCharacteristic;
+  BluetoothConnection? _connection;
   bool _isConnecting = false;
 
   // Config State
@@ -60,37 +63,93 @@ class _DashboardScreenState extends State<DashboardScreen> {
   void _connectBluetooth() async {
     setState(() => _isConnecting = true);
     
-    // Simple conceptual connection logic (placeholder for actual implementation)
+    // Request runtime permissions required for Android 12+ Nearby Devices
     try {
-      final isScanning = FlutterBluePlus.isScanningNow;
-      if (!isScanning) {
-        await FlutterBluePlus.startScan(timeout: const Duration(seconds: 4));
-      }
-      
-      FlutterBluePlus.scanResults.listen((results) {
-        for (ScanResult r in results) {
-          // You would filter for your HM-10/ESP32 robot name here
-          if (r.device.advName.contains('ROBOT')) {
-            FlutterBluePlus.stopScan();
-            // Implement device-specific connection here
-            // r.device.connect(...)
-            break;
-          }
-        }
-      });
+      await [
+        Permission.bluetooth,
+        Permission.bluetoothConnect,
+        Permission.bluetoothScan,
+        Permission.location,
+      ].request();
     } catch (e) {
-      debugPrint("BT Error: $e");
-    } finally {
-      setState(() => _isConnecting = false);
+      debugPrint("Permission error: $e");
     }
+
+    List<BluetoothDevice> pairedDevices = [];
+    try {
+      pairedDevices = await FlutterBluetoothSerial.instance.getBondedDevices();
+    } catch (e) {
+      debugPrint("SPP Error: $e");
+    }
+
+    if (!mounted) return;
+    showModalBottomSheet(
+      context: context,
+      backgroundColor: const Color(0xFF111827),
+      shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(20))),
+      builder: (context) {
+        return Column(
+          children: [
+            const Padding(
+              padding: EdgeInsets.all(20),
+              child: Text("Paired HC-05/06 Devices", style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: Color(0xFF00A99D))),
+            ),
+            const Text("Please pair your robot in Android Settings first!", style: TextStyle(fontSize: 10, color: Colors.grey)),
+            const SizedBox(height: 10),
+            Expanded(
+              child: pairedDevices.isEmpty 
+                  ? const Center(child: Text("No paired devices found.", style: TextStyle(color: Colors.white54)))
+                  : ListView.builder(
+                      itemCount: pairedDevices.length,
+                      itemBuilder: (c, i) {
+                        final d = pairedDevices[i];
+                        return ListTile(
+                          leading: const Icon(Icons.bluetooth, color: Colors.grey),
+                          title: Text(d.name ?? "Unknown Device", style: const TextStyle(fontWeight: FontWeight.bold, color: Colors.white)),
+                          subtitle: Text(d.address, style: const TextStyle(color: Colors.white54, fontSize: 10)),
+                          trailing: ElevatedButton(
+                            style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF00A99D), foregroundColor: Colors.white),
+                            child: const Text('CONNECT', style: TextStyle(fontSize: 10, fontWeight: FontWeight.bold)),
+                            onPressed: () async {
+                              Navigator.pop(context); // close modal
+                              setState(() => _isConnecting = true);
+                              try {
+                                BluetoothConnection connection = await BluetoothConnection.toAddress(d.address);
+                                setState(() {
+                                  _connectedDevice = d;
+                                  _connection = connection;
+                                  _isConnecting = false;
+                                });
+                              } catch (e) {
+                                debugPrint("Connection failed: $e");
+                                setState(() => _isConnecting = false);
+                              }
+                            },
+                          ),
+                        );
+                      },
+                    ),
+            ),
+          ],
+        );
+      },
+    ).whenComplete(() {
+      if (_connection == null) {
+        setState(() => _isConnecting = false);
+      }
+    });
   }
 
   void _disconnectBluetooth() async {
-    if (_connectedDevice != null) {
-      // await _connectedDevice!.disconnect();
+    if (_connection != null) {
+      try {
+        await _connection!.close();
+      } catch (e) {
+        debugPrint("Disconnect error: $e");
+      }
       setState(() {
         _connectedDevice = null;
-        _writeCharacteristic = null;
+        _connection = null;
       });
     }
   }
@@ -99,8 +158,9 @@ class _DashboardScreenState extends State<DashboardScreen> {
     // Print the exact string being sent to the console for debugging
     debugPrint("BLUETOOTH SEND: [ $cmd ]");
     
-    if (_writeCharacteristic != null) {
-      _writeCharacteristic!.write(cmd.codeUnits);
+    if (_connection != null && _connection!.isConnected) {
+      _connection!.output.add(Uint8List.fromList(utf8.encode(cmd)));
+      _connection!.output.allSent.then((_) {});
     } else {
       // Useful to know if the command was generated but the hardware isn't connected
       debugPrint("BLUETOOTH: Command discarded because hardware is offline.");
@@ -368,7 +428,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
                   });
                   // Send every active slider value separated by a comma
                   String payload = jointValues.sublist(0, dofCount).map((v) => v.toInt()).join(',');
-                  _sendCommand("ARM:[$payload]\n");
+                  _sendCommand("$payload\r\n");
                 },
               )
             ],
